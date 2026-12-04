@@ -14718,5 +14718,23 @@
         ]
       }
     }
+  },
+  {
+    "dataType": "CVE_RECORD",
+    "dataVersion": "5.1",
+    "cveMetadata": {
+      "cveId": "CVE-2026-138495",
+      "state": "RESERVED"
+    },
+    "containers": {}
+  },
+  {
+    "dataType": "CVE_RECORD",
+    "dataVersion": "5.1",
+    "cveMetadata": {
+      "cveId": "CVE-2026-138494",
+      "state": "RESERVED"
+    },
+    "containers": {}
   }
 ]
