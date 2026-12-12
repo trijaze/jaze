@@ -2,13 +2,19 @@ name: Sync CVE data
 
 on:
   schedule:
-    # Refresh CVE records once a week on Sunday at 00:37 UTC (07:37 AM ICT)
-    - cron: '37 0 * * 0'
+    # Refresh V1T & MITRE CVE records every 6 hours (off-peak minute :27 UTC)
+    - cron: '27 */6 * * *'
   workflow_dispatch:
+    inputs:
+      refresh_published:
+        description: 'Re-check already published CVE records on MITRE for metadata/CVSS updates'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
-  pull-requests: write
+  actions: write
 
 concurrency:
   group: sync-cves
@@ -16,46 +22,105 @@ concurrency:
 
 jobs:
   sync:
-    name: Refresh MITRE records
+    name: Refresh V1T & MITRE records
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
       - name: Check out default branch
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
 
       - name: Check out V1T source data
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           repository: xuanlockun/v1t
           path: vendor/v1t
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '20'
+          node-version: '22'
 
-      - name: Sync the validated V1T snapshot
-        run: node scripts/sync-v1t-data.js --source vendor/v1t
+      - name: Sync, validate, build, and push CVE updates to default branch
+        id: commit_sync
+        shell: bash
+        env:
+          REFRESH_PUBLISHED: ${{ inputs.refresh_published == true && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
 
-      - name: Refresh CVE cache from MITRE
-        run: node scripts/update-cves.js
+          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Validate data after refresh
-        run: npm run validate
+          sync_and_build() {
+            node scripts/sync-v1t-data.js --source vendor/v1t
+            if [ "$REFRESH_PUBLISHED" = "true" ]; then
+              node scripts/update-cves.js --refresh
+            else
+              node scripts/update-cves.js
+            fi
+            npm run validate
+            npm run build
+          }
 
-      - name: Verify production build
-        run: npm run build
+          stage_changes() {
+            SYNC_PATHS=(assets/data index.html cves blog 404.html feed.xml sitemap.xml)
+            for optional_path in assets/images/jaze_v1t.png favicon.ico; do
+              if [ -e "$optional_path" ]; then
+                SYNC_PATHS+=("$optional_path")
+              fi
+            done
+            git add -A -- "${SYNC_PATHS[@]}"
+          }
 
-      - name: Open or update the CVE data pull request
-        uses: peter-evans/create-pull-request@v7
-        with:
-          branch: automation/sync-cve-data
-          delete-branch: true
-          commit-message: "chore(cve): sync validated V1T and MITRE data"
-          title: "chore(cve): sync validated CVE data"
-          body: |
-            Automated refresh from the V1T source snapshot and MITRE CVE API.
+          sync_and_build
+          stage_changes
 
-            The workflow ran data validation, unit tests, and the production build before opening this pull request.
+          if git diff --cached --quiet; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            echo "No CVE data or static site changes to publish."
+            exit 0
+          fi
+
+          git commit -m "chore(cve): sync validated V1T and MITRE data"
+
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"; then
+              echo "pushed=true" >> "$GITHUB_OUTPUT"
+              echo "Successfully pushed synced CVE updates to ${DEFAULT_BRANCH}."
+              exit 0
+            fi
+
+            echo "Push attempt ${attempt} collided with a newer remote commit; resetting cleanly and regenerating..."
+            git fetch origin "${DEFAULT_BRANCH}"
+            git reset --hard "origin/${DEFAULT_BRANCH}"
+            sync_and_build
+            stage_changes
+
+            if git diff --cached --quiet; then
+              echo "pushed=false" >> "$GITHUB_OUTPUT"
+              echo "Remote branch already incorporated all CVE updates."
+              exit 0
+            fi
+
+            git commit -m "chore(cve): sync validated V1T and MITRE data"
+          done
+
+          echo "Failed to push synced CVE updates after 3 attempts." >&2
+          exit 1
+
+      - name: Trigger GitHub Pages deployment and validation workflows
+        if: steps.commit_sync.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
+          sleep 2
+          gh workflow run deploy-pages.yml --ref "$DEFAULT_BRANCH"
+          gh workflow run validate.yml --ref "$DEFAULT_BRANCH"

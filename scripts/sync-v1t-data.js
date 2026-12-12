@@ -6,6 +6,8 @@ const path = require('node:path');
 const {
     buildMemberLookup,
     filterCvesByFinder,
+    getLocalRecordId,
+    hasUsableRecordData,
     indexLocalRecords,
     validateCveFinders,
     writeJsonFilesAtomically
@@ -25,6 +27,7 @@ function parseArgs(argv) {
     let sourceRoot = process.env.V1T_SOURCE_DIR
         ? path.resolve(process.env.V1T_SOURCE_DIR)
         : defaultSourceRoot;
+    let forceRemote = false;
 
     for (let index = 0; index < argv.length; index += 1) {
         const argument = argv[index];
@@ -33,17 +36,19 @@ function parseArgs(argv) {
             if (!value) throw new Error('--source requires a directory path.');
             sourceRoot = path.resolve(value);
             index += 1;
+        } else if (argument === '--remote') {
+            forceRemote = true;
         } else {
             throw new Error(`Unknown argument: ${argument}`);
         }
     }
 
-    return { sourceRoot };
+    return { sourceRoot, forceRemote };
 }
 
-async function fetchRemoteJson(fileName) {
+async function fetchRemoteJson(fileName, fetchImpl = globalThis.fetch) {
     const url = `${GITHUB_RAW_BASE}/assets/data/${fileName}`;
-    const response = await fetch(url, {
+    const response = await fetchImpl(url, {
         headers: {
             Accept: 'application/json',
             'User-Agent': 'Jaze-Security-Research-Automation/1.0'
@@ -61,9 +66,9 @@ async function fetchRemoteJson(fileName) {
     }
 }
 
-async function fetchRemoteStaticAsset(asset) {
+async function fetchRemoteStaticAsset(asset, fetchImpl = globalThis.fetch) {
     const url = `${GITHUB_RAW_BASE}/${asset.source.join('/')}`;
-    const response = await fetch(url, {
+    const response = await fetchImpl(url, {
         headers: { 'User-Agent': 'Jaze-Security-Research-Automation/1.0' },
         cache: 'no-store'
     });
@@ -75,11 +80,15 @@ async function fetchRemoteStaticAsset(asset) {
     return { ...asset, filePath: url, content, isRemote: true };
 }
 
-async function readJsonSource(sourceRoot, fileName) {
+async function readJsonSource(sourceRoot, fileName, options = {}) {
+    if (options.forceRemote) {
+        return await fetchRemoteJson(fileName, options.fetchImpl);
+    }
+
     const filePath = path.join(sourceRoot, 'assets', 'data', fileName);
     if (!fsSync.existsSync(filePath)) {
         console.log(`[sync-v1t] Local file not found at ${filePath}. Falling back to GitHub raw upstream...`);
-        return await fetchRemoteJson(fileName);
+        return await fetchRemoteJson(fileName, options.fetchImpl);
     }
 
     let text;
@@ -96,11 +105,20 @@ async function readJsonSource(sourceRoot, fileName) {
     }
 }
 
-async function readStaticAssetSource(sourceRoot, asset) {
+async function readStaticAssetSource(sourceRoot, asset, options = {}) {
+    if (options.forceRemote) {
+        try {
+            return await fetchRemoteStaticAsset(asset, options.fetchImpl);
+        } catch (e) {
+            console.warn(`[sync-v1t] Remote asset fetch notice: ${e.message}`);
+            return null;
+        }
+    }
+
     const filePath = path.join(sourceRoot, ...asset.source);
     if (!fsSync.existsSync(filePath)) {
         try {
-            return await fetchRemoteStaticAsset(asset);
+            return await fetchRemoteStaticAsset(asset, options.fetchImpl);
         } catch (e) {
             console.warn(`[sync-v1t] Remote asset fetch notice: ${e.message}`);
             return null;
@@ -148,6 +166,103 @@ async function writeBinaryFileAtomically(targetPath, content) {
     }
 }
 
+function getRecordTimestamp(record) {
+    const raw = record?.cveMetadata?.dateUpdated || record?.cveMetadata?.datePublished || '';
+    const parsed = raw ? Date.parse(raw) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+}
+
+function getRecordAdpCount(record) {
+    return Array.isArray(record?.containers?.adp) ? record.containers.adp.length : 0;
+}
+
+function selectPreferredCveRecord(existingRecord, upstreamRecord) {
+    if (!existingRecord) return { record: upstreamRecord, source: 'upstream' };
+    if (!upstreamRecord) return { record: existingRecord, source: 'existing' };
+
+    const existingUsable = hasUsableRecordData(existingRecord);
+    const upstreamUsable = hasUsableRecordData(upstreamRecord);
+
+    // Never downgrade a hydrated local record back to an upstream RESERVED/empty placeholder.
+    if (existingUsable && !upstreamUsable) {
+        return { record: existingRecord, source: 'existing' };
+    }
+    if (!existingUsable && upstreamUsable) {
+        return { record: upstreamRecord, source: 'upstream' };
+    }
+
+    if (existingUsable && upstreamUsable) {
+        const existingTime = getRecordTimestamp(existingRecord);
+        const upstreamTime = getRecordTimestamp(upstreamRecord);
+        if (existingTime > upstreamTime) {
+            return { record: existingRecord, source: 'existing' };
+        }
+        if (existingTime === upstreamTime && getRecordAdpCount(existingRecord) > getRecordAdpCount(upstreamRecord)) {
+            return { record: existingRecord, source: 'existing' };
+        }
+    }
+
+    return { record: upstreamRecord, source: 'upstream' };
+}
+
+function mergeCveLocalRecords(existingRecords, upstreamRecords, activeIds = new Set()) {
+    const existingById = indexLocalRecords(existingRecords);
+    const merged = [];
+    const seenIds = new Set();
+    let preservedExistingCount = 0;
+
+    for (const upstreamRecord of upstreamRecords) {
+        const id = getLocalRecordId(upstreamRecord);
+        seenIds.add(id);
+        const existingRecord = existingById.get(id);
+        const choice = selectPreferredCveRecord(existingRecord, upstreamRecord);
+        if (choice.source === 'existing') {
+            preservedExistingCount += 1;
+        }
+        merged.push(choice.record);
+    }
+
+    for (const [id, existingRecord] of existingById.entries()) {
+        if (seenIds.has(id)) continue;
+        if (activeIds.has(id) && hasUsableRecordData(existingRecord)) {
+            preservedExistingCount += 1;
+            merged.push(existingRecord);
+        }
+    }
+
+    return { records: merged, preservedExistingCount };
+}
+
+function buildNextLocalCacheText(currentText, upstreamEntry, activeIds) {
+    if (!currentText) return upstreamEntry.text;
+
+    let currentParsed;
+    try {
+        currentParsed = JSON.parse(currentText);
+    } catch {
+        return upstreamEntry.text;
+    }
+
+    if (!Array.isArray(currentParsed)) {
+        return upstreamEntry.text;
+    }
+
+    const { records, preservedExistingCount } = mergeCveLocalRecords(
+        currentParsed,
+        upstreamEntry.value,
+        activeIds
+    );
+    if (preservedExistingCount === 0) {
+        if (JSON.stringify(currentParsed) === JSON.stringify(upstreamEntry.value)) {
+            return currentText;
+        }
+        return upstreamEntry.text;
+    }
+
+    const mergedText = `${JSON.stringify(records, null, 2)}\n`;
+    return JSON.stringify(currentParsed) === JSON.stringify(records) ? currentText : mergedText;
+}
+
 function validateSourceData(sources) {
     const members = sources['members.json'].value;
     const rawCveList = sources['cves-list.json'].value;
@@ -171,6 +286,7 @@ function validateSourceData(sources) {
         jazeCveCount: jazeItems.length,
         memberCount: members.length,
         localRecordCount: localRecordsById.size,
+        activeIds: new Set(normalizedItems.map(item => item.id)),
         missingLocalIds: normalizedItems
             .map(item => item.id)
             .filter(id => !localRecordsById.has(id))
@@ -180,11 +296,15 @@ function validateSourceData(sources) {
 async function syncV1tData(options = {}) {
     const sourceRoot = path.resolve(options.sourceRoot || defaultSourceRoot);
     const targetRoot = path.resolve(options.targetRoot || targetDataRoot);
+    const readOptions = {
+        forceRemote: Boolean(options.forceRemote),
+        fetchImpl: options.fetchImpl
+    };
     const sourceEntries = await Promise.all(DATA_FILES.map(
-        fileName => readJsonSource(sourceRoot, fileName)
+        fileName => readJsonSource(sourceRoot, fileName, readOptions)
     ));
     const assetEntries = await Promise.all(STATIC_ASSETS.map(
-        asset => readStaticAssetSource(sourceRoot, asset)
+        asset => readStaticAssetSource(sourceRoot, asset, readOptions)
     ));
     const sources = Object.fromEntries(sourceEntries.map(entry => [entry.fileName, entry]));
 
@@ -202,8 +322,11 @@ async function syncV1tData(options = {}) {
                 throw new Error(`Unable to inspect ${targetPath}: ${error.message}`);
             }
         }
-        if (currentText !== sources[fileName].text) {
-            changedFiles.push({ path: targetPath, text: sources[fileName].text, fileName });
+        const nextText = fileName === 'cves-local.json'
+            ? buildNextLocalCacheText(currentText, sources[fileName], summary.activeIds)
+            : sources[fileName].text;
+        if (currentText !== nextText) {
+            changedFiles.push({ path: targetPath, text: nextText, fileName });
         }
     }
 
@@ -230,7 +353,7 @@ async function syncV1tData(options = {}) {
 
     return {
         ...summary,
-        sourceRoot,
+        sourceRoot: options.forceRemote ? 'remote:xuanlockun/v1t' : sourceRoot,
         targetRoot,
         changedFiles: changedFiles.map(file => file.fileName),
         changedAssets
@@ -239,7 +362,11 @@ async function syncV1tData(options = {}) {
 
 async function main() {
     const options = parseArgs(process.argv.slice(2));
-    console.log(`Validating V1T data snapshot from ${options.sourceRoot}`);
+    console.log(
+        options.forceRemote
+            ? 'Validating V1T data snapshot from remote GitHub upstream...'
+            : `Validating V1T data snapshot from ${options.sourceRoot}`
+    );
     const summary = await syncV1tData(options);
     console.log(
         `Validated ${summary.inputGroupCount} group(s) -> ${summary.cveCount} CVE(s), `
@@ -270,8 +397,10 @@ module.exports = Object.freeze({
     DATA_FILES,
     STATIC_ASSETS,
     defaultSourceRoot,
+    mergeCveLocalRecords,
     parseArgs,
     readJsonSource,
+    selectPreferredCveRecord,
     syncV1tData,
     validateSourceData
 });

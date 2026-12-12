@@ -64,7 +64,9 @@ async function fetchMitreRecord(id, options = {}) {
             ? String(record.cveMetadata.cveId).trim().toUpperCase()
             : '';
         if (returnedId !== id) {
-            throw new Error(`MITRE response id mismatch for ${id}: ${returnedId || 'missing id'}`);
+            const mismatchError = new Error(`MITRE response id mismatch for ${id}: ${returnedId || 'missing id'}`);
+            mismatchError.nonRetryable = true;
+            throw mismatchError;
         }
         return record;
     } catch (error) {
@@ -105,8 +107,76 @@ function createCustomRecord(id) {
     };
 }
 
+function isRetryableMitreError(error) {
+    if (!error || error.nonRetryable) return false;
+    if (error.name === 'TimeoutError') return true;
+    if (error.status === undefined) return true;
+    return error.status === 429 || (error.status >= 500 && error.status < 600);
+}
+
+async function fetchMitreRecordWithRetry(id, options = {}) {
+    const retries = Number.isInteger(options.retries) && options.retries >= 0 ? options.retries : 2;
+    const retryDelayMs = Number.isFinite(options.retryDelayMs) && options.retryDelayMs >= 0
+        ? options.retryDelayMs
+        : 1000;
+
+    let lastError;
+    for (let attempt = 0; attempt <= retries; attempt += 1) {
+        try {
+            return await fetchMitreRecord(id, options);
+        } catch (error) {
+            lastError = error;
+            if (attempt >= retries || !isRetryableMitreError(error)) {
+                throw error;
+            }
+            const delay = retryDelayMs * (attempt + 1);
+            if (delay > 0) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+            }
+        }
+    }
+    throw lastError;
+}
+
+function shouldReplacePublishedRecord(existing, incoming) {
+    if (!existing) return true;
+    const existingState = existing?.cveMetadata?.state || '';
+    const incomingState = incoming?.cveMetadata?.state || '';
+    if (existingState !== incomingState && hasUsableRecordData(incoming)) return true;
+
+    const existingUpdated = Date.parse(existing?.cveMetadata?.dateUpdated || existing?.cveMetadata?.datePublished || 0) || 0;
+    const incomingUpdated = Date.parse(incoming?.cveMetadata?.dateUpdated || incoming?.cveMetadata?.datePublished || 0) || 0;
+    if (incomingUpdated > existingUpdated) return true;
+
+    const existingAdp = Array.isArray(existing?.containers?.adp) ? existing.containers.adp.length : 0;
+    const incomingAdp = Array.isArray(incoming?.containers?.adp) ? incoming.containers.adp.length : 0;
+    return incomingUpdated === existingUpdated && incomingAdp > existingAdp;
+}
+
+function parseArgs(argv) {
+    let finder = 'jaze';
+    let refreshPublished = false;
+
+    for (let index = 0; index < argv.length; index += 1) {
+        const arg = argv[index];
+        if (arg === '--refresh') {
+            refreshPublished = true;
+        } else if (arg === '--finder') {
+            const val = argv[index + 1];
+            if (!val) throw new Error('--finder requires a member identifier.');
+            finder = val;
+            index += 1;
+        } else {
+            throw new Error(`Unknown argument: ${arg}`);
+        }
+    }
+
+    return { finder, refreshPublished };
+}
+
 async function updateCves(options = {}) {
     const finder = options.finder || 'jaze';
+    const refreshPublished = Boolean(options.refreshPublished);
     const sourceListPath = path.resolve(options.listPath || listPath);
     const cachePath = path.resolve(options.outPath || outPath);
     const delayMs = Number.isFinite(options.delayMs) ? options.delayMs : FETCH_DELAY_MS;
@@ -118,6 +188,7 @@ async function updateCves(options = {}) {
     const targetItems = filterCvesByFinder(listData.value, finder);
     const localRecordsById = indexLocalRecords(cacheData.value);
     let fetchedCount = 0;
+    let updatedCount = 0;
     let cachedCount = 0;
     let reservedCount = 0;
     let customCount = 0;
@@ -125,7 +196,9 @@ async function updateCves(options = {}) {
 
     for (const item of targetItems) {
         const existing = localRecordsById.get(item.id);
-        if (hasUsableRecordData(existing)) {
+        const alreadyUsable = hasUsableRecordData(existing);
+
+        if (alreadyUsable && !refreshPublished) {
             cachedCount += 1;
             continue;
         }
@@ -136,9 +209,18 @@ async function updateCves(options = {}) {
         }
 
         try {
-            const record = await fetchMitreRecord(item.id, options);
-            localRecordsById.set(item.id, record);
-            fetchedCount += 1;
+            const record = await fetchMitreRecordWithRetry(item.id, options);
+            if (alreadyUsable) {
+                if (shouldReplacePublishedRecord(existing, record)) {
+                    localRecordsById.set(item.id, record);
+                    updatedCount += 1;
+                } else {
+                    cachedCount += 1;
+                }
+            } else {
+                localRecordsById.set(item.id, record);
+                fetchedCount += 1;
+            }
             if (delayMs > 0) {
                 await new Promise(resolve => setTimeout(resolve, delayMs));
             }
@@ -146,6 +228,10 @@ async function updateCves(options = {}) {
             if (error.status === 404) {
                 if (!existing) localRecordsById.set(item.id, createReservedRecord(item.id));
                 reservedCount += 1;
+            } else if (alreadyUsable) {
+                // Do not fail a refresh run if an already-published record had a transient lookup issue.
+                cachedCount += 1;
+                console.warn(`Unable to refresh published ${item.id}: ${error.message}`);
             } else {
                 failedCount += 1;
                 console.warn(`Unable to update ${item.id}: ${error.message}`);
@@ -164,6 +250,7 @@ async function updateCves(options = {}) {
         targetCount: targetItems.length,
         cachedCount,
         fetchedCount,
+        updatedCount,
         reservedCount,
         customCount,
         failedCount,
@@ -172,12 +259,13 @@ async function updateCves(options = {}) {
 }
 
 async function main() {
-    console.log(`Updating Jaze CVE cache from ${listPath}`);
-    const summary = await updateCves();
+    const { finder, refreshPublished } = parseArgs(process.argv.slice(2));
+    console.log(`Updating Jaze CVE cache from ${listPath}${refreshPublished ? ' (refreshing published records)' : ''}`);
+    const summary = await updateCves({ finder, refreshPublished });
     console.log(
         `${summary.targetCount} target(s): ${summary.cachedCount} cached, `
-        + `${summary.fetchedCount} fetched, ${summary.reservedCount} reserved, `
-        + `${summary.customCount} custom, ${summary.failedCount} failed.`
+        + `${summary.fetchedCount} fetched, ${summary.updatedCount} refreshed, `
+        + `${summary.reservedCount} reserved, ${summary.customCount} custom, ${summary.failedCount} failed.`
     );
     console.log(summary.changed ? `Updated ${outPath}` : 'No cache changes were required.');
     if (summary.failedCount) process.exitCode = 1;
@@ -196,5 +284,9 @@ module.exports = Object.freeze({
     createCustomRecord,
     createReservedRecord,
     fetchMitreRecord,
+    fetchMitreRecordWithRetry,
+    isRetryableMitreError,
+    parseArgs,
+    shouldReplacePublishedRecord,
     updateCves
 });
