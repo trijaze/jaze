@@ -15064,5 +15064,14 @@
         }
       ]
     }
+  },
+  {
+    "dataType": "CVE_RECORD",
+    "dataVersion": "5.1",
+    "cveMetadata": {
+      "cveId": "CVE-2026-151012",
+      "state": "RESERVED"
+    },
+    "containers": {}
   }
 ]
