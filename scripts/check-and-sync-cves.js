@@ -23,13 +23,23 @@ const SYNC_GIT_PATHS = Object.freeze([
     'sitemap.xml'
 ]);
 
+const IN_PROGRESS_GIT_MARKERS = Object.freeze([
+    { marker: 'MERGE_HEAD', kind: 'merge', abortHint: 'git merge --abort' },
+    { marker: 'REBASE_HEAD', kind: 'rebase', abortHint: 'git rebase --abort' },
+    { marker: 'rebase-merge', kind: 'rebase', abortHint: 'git rebase --abort' },
+    { marker: 'rebase-apply', kind: 'rebase', abortHint: 'git rebase --abort' },
+    { marker: 'CHERRY_PICK_HEAD', kind: 'cherry-pick', abortHint: 'git cherry-pick --abort' },
+    { marker: 'REVERT_HEAD', kind: 'revert', abortHint: 'git revert --abort' }
+]);
+
 function parseArgs(argv) {
     let v1tPath = process.env.V1T_SOURCE_DIR || process.env.V1T_CVES_PATH || null;
-    let prePush = argv.includes('--pre-push');
-    let commit = argv.includes('--commit');
-    let forceRemote = argv.includes('--remote');
-    let forceLocal = argv.includes('--local');
-    let refreshPublished = argv.includes('--refresh');
+    const prePush = argv.includes('--pre-push');
+    const commit = argv.includes('--commit');
+    const forceRemote = argv.includes('--remote');
+    const forceLocal = argv.includes('--local');
+    const refreshPublished = argv.includes('--refresh');
+    const noRemoteSync = argv.includes('--no-remote-sync');
 
     for (let index = 0; index < argv.length; index += 1) {
         const arg = argv[index];
@@ -44,6 +54,7 @@ function parseArgs(argv) {
             || arg === '--remote'
             || arg === '--local'
             || arg === '--refresh'
+            || arg === '--no-remote-sync'
         ) {
             continue;
         } else {
@@ -61,7 +72,8 @@ function parseArgs(argv) {
         commit,
         forceRemote,
         forceLocal,
-        refreshPublished
+        refreshPublished,
+        noRemoteSync
     };
 }
 
@@ -193,6 +205,258 @@ function getSyncGitStatus(projectRoot = PROJECT_ROOT, spawnGit = spawnSync) {
     return (res.stdout || '').trim();
 }
 
+function inspectGitRepositoryState(projectRoot = PROJECT_ROOT, spawnGit = spawnSync) {
+    const gitDirResult = runGit(['rev-parse', '--git-dir'], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    if (gitDirResult.status !== 0) {
+        return {
+            isGitRepo: false,
+            gitDir: null,
+            inProgress: null,
+            unmergedPaths: [],
+            allDirtyStatus: '',
+            syncDirtyStatus: ''
+        };
+    }
+
+    const rawGitDir = (gitDirResult.stdout || '').trim();
+    const gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.resolve(projectRoot, rawGitDir);
+
+    let inProgress = null;
+    for (const candidate of IN_PROGRESS_GIT_MARKERS) {
+        if (fs.existsSync(path.join(gitDir, candidate.marker))) {
+            inProgress = candidate;
+            break;
+        }
+    }
+
+    const unmergedResult = runGit(['ls-files', '--unmerged'], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    const unmergedPaths = [...new Set(
+        (unmergedResult.stdout || '')
+            .split(/\r?\n/)
+            .map(line => line.trim())
+            .filter(Boolean)
+            .map(line => line.split(/\t+/).pop())
+            .filter(Boolean)
+    )];
+
+    const allDirtyResult = runGit(['status', '--porcelain'], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+
+    return {
+        isGitRepo: true,
+        gitDir,
+        inProgress,
+        unmergedPaths,
+        allDirtyStatus: (allDirtyResult.stdout || '').trim(),
+        syncDirtyStatus: getSyncGitStatus(projectRoot, spawnGit)
+    };
+}
+
+function getUpstreamTrackingInfo(projectRoot = PROJECT_ROOT, spawnGit = spawnSync) {
+    const branchRes = runGit(['rev-parse', '--abbrev-ref', 'HEAD'], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    if (branchRes.status !== 0) return null;
+    const branch = (branchRes.stdout || '').trim();
+    if (!branch || branch === 'HEAD') return null;
+
+    const upstreamRes = runGit(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    if (upstreamRes.status !== 0) return null;
+
+    const upstream = (upstreamRes.stdout || '').trim();
+    if (!upstream) return null;
+
+    const remoteCfg = runGit(['config', `branch.${branch}.remote`], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    const configuredRemote = (remoteCfg.stdout || '').trim();
+    const slashIndex = upstream.indexOf('/');
+    const remote = configuredRemote || (slashIndex > 0 ? upstream.slice(0, slashIndex) : 'origin');
+    const remoteBranch = upstream.startsWith(`${remote}/`)
+        ? upstream.slice(remote.length + 1)
+        : (slashIndex > 0 ? upstream.slice(slashIndex + 1) : branch);
+
+    return { branch, upstream, remote, remoteBranch };
+}
+
+function getAheadBehindCounts(projectRoot, upstream, spawnGit = spawnSync) {
+    const revListRes = runGit(['rev-list', '--left-right', '--count', `HEAD...${upstream}`], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    if (revListRes.status !== 0) return null;
+    const parts = (revListRes.stdout || '').trim().split(/\s+/);
+    if (parts.length < 2) return null;
+    const aheadCount = Number.parseInt(parts[0], 10);
+    const behindCount = Number.parseInt(parts[1], 10);
+    if (!Number.isFinite(aheadCount) || !Number.isFinite(behindCount)) return null;
+    return { aheadCount, behindCount };
+}
+
+function hasOnlyAutoSyncCommits(projectRoot, upstream, spawnGit = spawnSync) {
+    const subjectsRes = runGit(['log', '--format=%s', `${upstream}..HEAD`], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    if (subjectsRes.status !== 0) return false;
+    const subjects = (subjectsRes.stdout || '')
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+    return subjects.length > 0 && subjects.every(subject => /^chore\(cve\): auto-sync\b/.test(subject));
+}
+
+function syncLocalBranchWithRemote(projectRoot, repoState, options = {}) {
+    const spawnGit = options.spawnGit || spawnSync;
+    const tracking = getUpstreamTrackingInfo(projectRoot, spawnGit);
+    if (!tracking) {
+        return { checked: false, updated: false, aheadCount: 0, behindCount: 0, reason: 'no-upstream' };
+    }
+
+    if (!options.skipFetch) {
+        let fetchRes = runGit(['fetch', tracking.remote, tracking.remoteBranch], {
+            cwd: projectRoot,
+            spawnGit,
+            allowNonZero: true
+        });
+        if (fetchRes.status !== 0) {
+            fetchRes = runGit(['fetch', tracking.remote], {
+                cwd: projectRoot,
+                spawnGit,
+                allowNonZero: true
+            });
+        }
+        if (fetchRes.status !== 0) {
+            const msg = (fetchRes.stderr || fetchRes.stdout || '').trim();
+            console.warn(
+                `[CVE Checker] Remote sync check skipped (unable to fetch ${tracking.remote}: ${msg || 'offline'}).`
+            );
+            return { checked: false, updated: false, aheadCount: 0, behindCount: 0, reason: 'fetch-failed' };
+        }
+    }
+
+    const counts = getAheadBehindCounts(projectRoot, tracking.upstream, spawnGit);
+    if (!counts) {
+        return { checked: false, updated: false, aheadCount: 0, behindCount: 0, reason: 'count-unavailable' };
+    }
+
+    const { aheadCount, behindCount } = counts;
+    if (behindCount === 0) {
+        return {
+            checked: true,
+            updated: false,
+            aheadCount,
+            behindCount,
+            upstream: tracking.upstream,
+            reason: 'up-to-date'
+        };
+    }
+
+    if (aheadCount === 0) {
+        const ffRes = runGit(['merge', '--ff-only', tracking.upstream], {
+            cwd: projectRoot,
+            spawnGit,
+            allowNonZero: true
+        });
+        if (ffRes.status !== 0) {
+            const detail = (ffRes.stderr || ffRes.stdout || '').trim();
+            const err = new Error(
+                `Local branch is ${behindCount} commit(s) behind ${tracking.upstream} and could not fast-forward (${detail}). Commit or stash local changes and run "git pull --rebase".`
+            );
+            err.exitCode = 1;
+            throw err;
+        }
+
+        const headSha = runGit(['rev-parse', '--short', 'HEAD'], { cwd: projectRoot, spawnGit }).stdout.trim();
+        console.log(
+            `[CVE Checker] Fast-forwarded local branch to ${tracking.upstream} (${headSha}, ${behindCount} commit(s) synced).`
+        );
+        return {
+            checked: true,
+            updated: true,
+            method: 'ff-only',
+            aheadCount: 0,
+            behindCount: 0,
+            upstream: tracking.upstream,
+            headSha
+        };
+    }
+
+    if (repoState.allDirtyStatus) {
+        const err = new Error(
+            `Local branch diverged (${aheadCount} ahead, ${behindCount} behind ${tracking.upstream}) and has uncommitted edits. Commit or stash your edits, then run "git pull --rebase" before pushing.`
+        );
+        err.exitCode = 1;
+        throw err;
+    }
+
+    const rebaseRes = runGit(['rebase', tracking.upstream], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    if (rebaseRes.status === 0) {
+        const postCounts = getAheadBehindCounts(projectRoot, tracking.upstream, spawnGit);
+        const headSha = runGit(['rev-parse', '--short', 'HEAD'], { cwd: projectRoot, spawnGit }).stdout.trim();
+        console.log(
+            `[CVE Checker] Rebased local commits cleanly onto ${tracking.upstream} (${headSha}).`
+        );
+        return {
+            checked: true,
+            updated: true,
+            method: 'rebase',
+            aheadCount: postCounts ? postCounts.aheadCount : aheadCount,
+            behindCount: postCounts ? postCounts.behindCount : 0,
+            upstream: tracking.upstream,
+            headSha
+        };
+    }
+
+    const conflictFilesRes = runGit(['diff', '--name-only', '--diff-filter=U'], {
+        cwd: projectRoot,
+        spawnGit,
+        allowNonZero: true
+    });
+    const conflictFiles = (conflictFilesRes.stdout || '')
+        .split(/\r?\n/)
+        .map(line => line.trim())
+        .filter(Boolean);
+
+    runGit(['rebase', '--abort'], { cwd: projectRoot, spawnGit, allowNonZero: true });
+
+    const conflictSummary = conflictFiles.length ? ` on ${conflictFiles.join(', ')}` : '';
+    const onlyAutoSync = hasOnlyAutoSyncCommits(projectRoot, tracking.upstream, spawnGit);
+    const hint = onlyAutoSync
+        ? `Your unpushed commits are auto-sync CVE commits that collided with ${tracking.upstream}. Run "git reset --hard ${tracking.upstream} && npm run sync" then "git push".`
+        : `Resolve conflicts manually by running "git pull --rebase" before pushing.`;
+    const err = new Error(
+        `Local branch diverged (${aheadCount} ahead, ${behindCount} behind ${tracking.upstream}) and auto-rebase stopped cleanly due to conflicts${conflictSummary}. ${hint}`
+    );
+    err.exitCode = 1;
+    throw err;
+}
+
 function summarizeCveChanges(v1tData, jazeList, jazeLocal) {
     const v1tJazeItems = filterCvesByFinder(v1tData.cveList, 'jaze');
     const jazeItems = filterCvesByFinder(jazeList, 'jaze');
@@ -223,6 +487,40 @@ function summarizeCveChanges(v1tData, jazeList, jazeLocal) {
     return { v1tJazeItems, jazeItems, newCveIds, statusUpdates };
 }
 
+function assertCleanGitPreconditions(repoState, { shouldCommit, isPrePush }) {
+    if (!repoState.isGitRepo) return;
+
+    if (repoState.inProgress || repoState.unmergedPaths.length > 0) {
+        const actionDesc = repoState.inProgress
+            ? `an unfinished Git ${repoState.inProgress.kind} (${repoState.inProgress.marker})`
+            : 'unmerged conflict paths';
+        const abortHint = repoState.inProgress
+            ? repoState.inProgress.abortHint
+            : 'resolve conflicts or run "git merge --abort"';
+        const details = repoState.unmergedPaths.length
+            ? ` Unmerged file(s): ${repoState.unmergedPaths.join(', ')}.`
+            : '';
+        const err = new Error(
+            `Repository has ${actionDesc}.${details} Finish it or run "${abortHint}" before syncing/pushing.`
+        );
+        err.exitCode = 1;
+        throw err;
+    }
+
+    if (shouldCommit && !process.env.AUTO_SYNCING_PUSH && repoState.syncDirtyStatus) {
+        console.warn('[CVE Checker] Uncommitted changes exist in CVE data or generated site files:');
+        console.warn(repoState.syncDirtyStatus);
+        if (isPrePush) {
+            console.warn('[CVE Checker] Commit or stash them before pushing (or set SKIP_PRE_PUSH=1).');
+        }
+        const err = new Error(
+            'Uncommitted CVE/generated files must be committed or stashed before auto-syncing.'
+        );
+        err.exitCode = 1;
+        throw err;
+    }
+}
+
 async function checkAndSyncCves(options = {}) {
     const projectRoot = path.resolve(options.projectRoot || PROJECT_ROOT);
     const jazeListPath = options.jazeListPath || path.join(projectRoot, 'assets', 'data', 'cves-list.json');
@@ -230,6 +528,11 @@ async function checkAndSyncCves(options = {}) {
     const dataRoot = options.dataRoot || path.join(projectRoot, 'assets', 'data');
     const isPrePush = Boolean(options.prePush || process.argv.includes('--pre-push'));
     const shouldCommit = Boolean(options.commit || isPrePush || process.argv.includes('--commit'));
+    const skipRemoteSync = Boolean(
+        options.noRemoteSync
+        || process.argv.includes('--no-remote-sync')
+        || process.env.SKIP_REMOTE_SYNC === '1'
+    );
     const explicitV1tPath = options.v1tPath || process.env.V1T_SOURCE_DIR || process.env.V1T_CVES_PATH || null;
     const syncV1tFn = options.syncV1tData || syncV1tData;
     const updateCvesFn = options.updateCves || updateCves;
@@ -237,19 +540,23 @@ async function checkAndSyncCves(options = {}) {
     const spawnGit = options.spawnGit || spawnSync;
     const fetchImpl = options.fetchImpl || globalThis.fetch;
 
-    let preSyncDirtyStatus = '';
-    if (shouldCommit && !process.env.AUTO_SYNCING_PUSH) {
-        preSyncDirtyStatus = getSyncGitStatus(projectRoot, spawnGit);
+    const repoState = inspectGitRepositoryState(projectRoot, spawnGit);
+    assertCleanGitPreconditions(repoState, { shouldCommit, isPrePush });
+
+    let remoteSyncResult = { checked: false, updated: false, aheadCount: 0, behindCount: 0 };
+    if (shouldCommit && repoState.isGitRepo && !skipRemoteSync && !process.env.AUTO_SYNCING_PUSH) {
+        remoteSyncResult = syncLocalBranchWithRemote(projectRoot, repoState, {
+            spawnGit,
+            skipFetch: Boolean(options.skipFetch)
+        });
     }
 
     console.log('[CVE Checker] Evaluating upstream V1T data...');
-    let v1tData = null;
     let newCveIds = [];
-    let statusUpdates = [];
     let changed = false;
 
     try {
-        v1tData = await loadV1tData(explicitV1tPath, {
+        const v1tData = await loadV1tData(explicitV1tPath, {
             explicitV1tPath: Boolean(explicitV1tPath),
             forceRemote: Boolean(options.forceRemote),
             forceLocal: Boolean(options.forceLocal),
@@ -260,7 +567,6 @@ async function checkAndSyncCves(options = {}) {
         const jazeLocal = JSON.parse(fs.readFileSync(jazeLocalPath, 'utf8'));
         const summary = summarizeCveChanges(v1tData, jazeList, jazeLocal);
         newCveIds = summary.newCveIds;
-        statusUpdates = summary.statusUpdates;
 
         console.log(
             `[CVE Checker] Upstream V1T (${v1tData.sourceType}) Jaze CVEs: ${summary.v1tJazeItems.length} | Local Jaze CVEs: ${summary.jazeItems.length}`
@@ -268,9 +574,9 @@ async function checkAndSyncCves(options = {}) {
         if (newCveIds.length > 0) {
             console.log(`[CVE Checker] New CVE ID(s) detected: ${newCveIds.join(', ')}`);
         }
-        if (statusUpdates.length > 0) {
+        if (summary.statusUpdates.length > 0) {
             console.log(
-                `[CVE Checker] Advisory update(s) detected: ${statusUpdates.map(u => `${u.id} (${u.from} -> ${u.to})`).join(', ')}`
+                `[CVE Checker] Advisory update(s) detected: ${summary.statusUpdates.map(u => `${u.id} (${u.from} -> ${u.to})`).join(', ')}`
             );
         }
 
@@ -327,25 +633,8 @@ async function checkAndSyncCves(options = {}) {
         console.log(`[CVE Checker] Local Jaze CVE archive is up to date (${updatedJazeItems.length} CVEs).`);
     }
 
-    if (isPrePush && preSyncDirtyStatus && !changed) {
-        console.warn('[CVE Checker] Uncommitted changes exist in CVE data or generated site files:');
-        console.warn(preSyncDirtyStatus);
-        console.warn('[CVE Checker] Commit or stash them before pushing (or set SKIP_PRE_PUSH=1).');
-        const exitError = new Error('Uncommitted CVE/generated files must be committed before pushing.');
-        exitError.exitCode = 1;
-        throw exitError;
-    }
-
     let committedHash = null;
     if (shouldCommit && changed && !process.env.AUTO_SYNCING_PUSH) {
-        if (preSyncDirtyStatus) {
-            const err = new Error(
-                'Cannot auto-commit synced CVE data because CVE/generated paths already had uncommitted local edits. Please commit or stash them first.'
-            );
-            err.exitCode = 1;
-            throw err;
-        }
-
         const existingPaths = resolveExistingSyncPaths(projectRoot);
         const postSyncStatus = getSyncGitStatus(projectRoot, spawnGit);
         if (postSyncStatus) {
@@ -362,24 +651,35 @@ async function checkAndSyncCves(options = {}) {
                 runGit(['commit', '-m', commitMsg], { cwd: projectRoot, spawnGit });
                 committedHash = runGit(['rev-parse', '--short', 'HEAD'], { cwd: projectRoot, spawnGit }).stdout.trim();
                 console.log(`[CVE Checker] Created commit ${committedHash}: ${commitMsg}`);
-
-                if (isPrePush) {
-                    // Abort the in-flight git push cleanly because Git already resolved the pre-hook HEAD SHA.
-                    // The very next `git push` sees no CVE diff and pushes the auto-sync commit cleanly.
-                    console.log(
-                        `[CVE Checker] Auto-synced CVE updates into commit ${committedHash}. Re-run "git push" now to push all commits.`
-                    );
-                    return {
-                        inSync: false,
-                        count: updatedJazeItems.length,
-                        newCount: newCveIds.length,
-                        changed: true,
-                        committedHash,
-                        requiresPushRetry: true
-                    };
-                }
             }
         }
+    }
+
+    const headMovedDuringHook = Boolean(isPrePush && (committedHash || remoteSyncResult.updated));
+    if (headMovedDuringHook) {
+        if (committedHash) {
+            console.log(
+                `[CVE Checker] Auto-synced CVE updates into commit ${committedHash}. Re-run "git push" now to push cleanly.`
+            );
+        } else if (remoteSyncResult.aheadCount > 0) {
+            console.log(
+                `[CVE Checker] Rebased local commits onto ${remoteSyncResult.upstream} (${remoteSyncResult.headSha}). Re-run "git push" now to push the updated commits.`
+            );
+        } else {
+            console.log(
+                `[CVE Checker] Local branch caught up to ${remoteSyncResult.upstream} (${remoteSyncResult.headSha}) and is already 100% in sync with GitHub.`
+            );
+        }
+
+        return {
+            inSync: !changed && !remoteSyncResult.updated,
+            count: updatedJazeItems.length,
+            newCount: newCveIds.length,
+            changed,
+            branchUpdated: remoteSyncResult.updated,
+            committedHash,
+            requiresPushRetry: true
+        };
     }
 
     return {
@@ -387,6 +687,7 @@ async function checkAndSyncCves(options = {}) {
         count: updatedJazeItems.length,
         newCount: newCveIds.length,
         changed,
+        branchUpdated: remoteSyncResult.updated,
         committedHash,
         requiresPushRetry: false
     };
@@ -409,10 +710,14 @@ if (require.main === module) {
 module.exports = Object.freeze({
     DEFAULT_V1T_DIR,
     SYNC_GIT_PATHS,
+    assertCleanGitPreconditions,
     checkAndSyncCves,
     getSyncGitStatus,
+    getUpstreamTrackingInfo,
+    inspectGitRepositoryState,
     loadV1tData,
     parseArgs,
     resolveExistingSyncPaths,
-    summarizeCveChanges
+    summarizeCveChanges,
+    syncLocalBranchWithRemote
 });

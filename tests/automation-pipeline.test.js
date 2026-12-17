@@ -362,7 +362,7 @@ test('pre-push automation commits updated CVE files + rebuilt root pages without
     const remoteCommit = execSync('git rev-parse --short main', { cwd: bareRemote, encoding: 'utf8' }).trim();
     assert.equal(remoteCommit, firstResult.committedHash);
 
-    // Dirty check: uncommitted edits in SYNC_GIT_PATHS must block push cleanly instead of silent omission
+    // Dirty check: uncommitted edits in SYNC_GIT_PATHS must block push cleanly BEFORE overwriting working tree
     fs.writeFileSync(path.join(workRepo, 'index.html'), '<h1>uncommitted manual edit</h1>\n');
     await assert.rejects(
         () => checkAndSyncCves({
@@ -378,6 +378,182 @@ test('pre-push automation commits updated CVE files + rebuilt root pages without
         }),
         /Uncommitted CVE\/generated files/
     );
+    assert.equal(
+        fs.readFileSync(path.join(workRepo, 'index.html'), 'utf8'),
+        '<h1>uncommitted manual edit</h1>\n',
+        'Dirty check must fail before modifying working tree files'
+    );
+});
+
+test('pre-push fast-forwards cleanly behind origin/main, rebases diverged manual commits, and protects merge conflicts', async t => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'jaze-divergence-guard-'));
+    const bareRemote = path.join(tmp, 'remote.git');
+    const localRepo = path.join(tmp, 'local');
+    const botRepo = path.join(tmp, 'bot');
+    const v1tSource = path.join(tmp, 'v1t-src');
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+    execSync(`git init --bare "${bareRemote}"`, { stdio: 'pipe' });
+    execSync(`git clone "${bareRemote}" "${localRepo}"`, { stdio: 'pipe' });
+    execSync('git config user.name "Jaze Test"', { cwd: localRepo });
+    execSync('git config user.email "jaze-test@example.com"', { cwd: localRepo });
+
+    fs.mkdirSync(path.join(localRepo, 'assets', 'data'), { recursive: true });
+    fs.mkdirSync(path.join(localRepo, 'assets', 'css'), { recursive: true });
+    fs.mkdirSync(path.join(localRepo, 'cves', 'CVE-2026-50001'), { recursive: true });
+    fs.mkdirSync(path.join(localRepo, 'blog'), { recursive: true });
+    fs.mkdirSync(path.join(v1tSource, 'assets', 'data'), { recursive: true });
+
+    const members = [{ id: 'jaze', name: 'Jaze', aliases: ['jz'] }];
+    const baseList = [{ id: 'CVE-2026-50001', finders: ['Jaze'] }];
+    const reservedLocal = [makeReservedRecord('CVE-2026-50001')];
+    const publishedLocal = [makePublishedRecord('CVE-2026-50001')];
+
+    fs.writeFileSync(path.join(localRepo, '.gitattributes'), '* text=auto eol=lf\n');
+    fs.writeFileSync(path.join(localRepo, 'assets', 'data', 'members.json'), `${JSON.stringify(members, null, 2)}\n`);
+    fs.writeFileSync(path.join(localRepo, 'assets', 'data', 'cves-list.json'), `${JSON.stringify(baseList, null, 2)}\n`);
+    fs.writeFileSync(path.join(localRepo, 'assets', 'data', 'cves-local.json'), `${JSON.stringify(reservedLocal, null, 2)}\n`);
+    fs.writeFileSync(path.join(localRepo, 'assets', 'css', 'cves.css'), '.cve-id { color: #fff; }\n');
+    fs.writeFileSync(path.join(localRepo, 'index.html'), '<h1>base</h1>\n');
+    fs.writeFileSync(path.join(localRepo, 'cves', 'index.html'), '<h1>cves base</h1>\n');
+    fs.writeFileSync(path.join(localRepo, 'cves', 'CVE-2026-50001', 'index.html'), '<p>reserved</p>\n');
+    fs.writeFileSync(path.join(localRepo, 'blog', 'index.html'), '<p>blog</p>\n');
+    fs.writeFileSync(path.join(localRepo, '404.html'), '<p>404</p>\n');
+    fs.writeFileSync(path.join(localRepo, 'feed.xml'), '<rss/>\n');
+    fs.writeFileSync(path.join(localRepo, 'sitemap.xml'), '<urlset>base</urlset>\n');
+    execSync('git add -A && git commit -m "init" && git branch -M main && git push -u origin main', {
+        cwd: localRepo,
+        stdio: 'pipe'
+    });
+
+    // Separate bot clone pushes remote CVE update (simulating GitHub Actions Sync CVE data)
+    execSync(`git clone -b main "${bareRemote}" "${botRepo}"`, { stdio: 'pipe' });
+    execSync('git config user.name "github-actions[bot]"', { cwd: botRepo });
+    execSync('git config user.email "bot@example.com"', { cwd: botRepo });
+    fs.writeFileSync(path.join(botRepo, 'assets', 'data', 'cves-local.json'), `${JSON.stringify(publishedLocal, null, 2)}\n`);
+    fs.writeFileSync(path.join(botRepo, 'index.html'), '<h1>bot published 50001</h1>\n');
+    fs.writeFileSync(path.join(botRepo, 'cves', 'CVE-2026-50001', 'index.html'), '<p>published 50001</p>\n');
+    execSync('git add -A && git commit -m "chore(cve): sync validated V1T and MITRE data" && git push origin main', {
+        cwd: botRepo,
+        stdio: 'pipe'
+    });
+    const botSha = execSync('git rev-parse --short HEAD', { cwd: botRepo, encoding: 'utf8' }).trim();
+
+    // Local is behind origin/main (0 ahead, 1 behind), while V1T adds new CVE-2026-50002
+    const expandedList = [{ ids: ['CVE-2026-50001', 'CVE-2026-50002'], finders: ['Jaze'] }];
+    const expandedLocal = [makePublishedRecord('CVE-2026-50001'), makeReservedRecord('CVE-2026-50002')];
+    fs.writeFileSync(path.join(v1tSource, 'assets', 'data', 'members.json'), `${JSON.stringify(members, null, 2)}\n`);
+    fs.writeFileSync(path.join(v1tSource, 'assets', 'data', 'cves-list.json'), `${JSON.stringify(expandedList, null, 2)}\n`);
+    fs.writeFileSync(path.join(v1tSource, 'assets', 'data', 'cves-local.json'), `${JSON.stringify(expandedLocal, null, 2)}\n`);
+
+    const fakeBuild = async () => {
+        fs.writeFileSync(path.join(localRepo, 'index.html'), '<h1>includes 50001 and 50002</h1>\n');
+        fs.mkdirSync(path.join(localRepo, 'cves', 'CVE-2026-50002'), { recursive: true });
+        fs.writeFileSync(path.join(localRepo, 'cves', 'CVE-2026-50002', 'index.html'), '<p>reserved 50002</p>\n');
+        fs.writeFileSync(path.join(localRepo, 'sitemap.xml'), '<urlset>50002</urlset>\n');
+        return { fileCount: 11, htmlCount: 6 };
+    };
+    const mitreFetch = async () => ({ ok: false, status: 404, statusText: 'Not Found', async json() { return {}; } });
+
+    const caughtUpResult = await checkAndSyncCves({
+        projectRoot: localRepo,
+        dataRoot: path.join(localRepo, 'assets', 'data'),
+        jazeListPath: path.join(localRepo, 'assets', 'data', 'cves-list.json'),
+        jazeLocalPath: path.join(localRepo, 'assets', 'data', 'cves-local.json'),
+        v1tPath: v1tSource,
+        prePush: true,
+        commit: true,
+        generateSite: fakeBuild,
+        fetchImpl: mitreFetch
+    });
+
+    assert.equal(caughtUpResult.branchUpdated, true);
+    assert.equal(caughtUpResult.changed, true);
+    assert.equal(caughtUpResult.requiresPushRetry, true);
+
+    // Verify zero divergence: botSha is now an ancestor of local HEAD
+    const linearParent = execSync('git rev-parse --short HEAD~1', { cwd: localRepo, encoding: 'utf8' }).trim();
+    assert.equal(linearParent, botSha, 'Auto-sync commit must sit linearly on top of remote bot commit');
+    execSync('git push origin main --no-verify', { cwd: localRepo, stdio: 'pipe' });
+
+    // Bot pushes another CVE sync while local has an unpushed CSS commit (1 ahead, 1 behind, non-overlapping)
+    const cssUpdated = '.cve-id { color: #00ff41; }\n';
+    fs.writeFileSync(path.join(localRepo, 'assets', 'css', 'cves.css'), cssUpdated);
+    execSync('git add assets/css/cves.css && git commit -m "style: highlight cve id"', { cwd: localRepo, stdio: 'pipe' });
+
+    fs.writeFileSync(path.join(botRepo, 'cves', 'CVE-2026-50001', 'index.html'), '<p>adp enriched</p>\n');
+    execSync('git pull && git add -A && git commit -m "chore(cve): sync validated V1T and MITRE data" && git push origin main', {
+        cwd: botRepo,
+        stdio: 'pipe'
+    });
+    const botSha2 = execSync('git rev-parse --short HEAD', { cwd: botRepo, encoding: 'utf8' }).trim();
+
+    const rebasedResult = await checkAndSyncCves({
+        projectRoot: localRepo,
+        dataRoot: path.join(localRepo, 'assets', 'data'),
+        jazeListPath: path.join(localRepo, 'assets', 'data', 'cves-list.json'),
+        jazeLocalPath: path.join(localRepo, 'assets', 'data', 'cves-local.json'),
+        v1tPath: v1tSource,
+        prePush: true,
+        commit: true,
+        generateSite: fakeBuild,
+        fetchImpl: mitreFetch
+    });
+    assert.equal(rebasedResult.branchUpdated, true);
+    assert.equal(rebasedResult.requiresPushRetry, true);
+    assert.equal(execSync('git rev-parse --short HEAD~1', { cwd: localRepo, encoding: 'utf8' }).trim(), botSha2);
+    assert.equal(fs.readFileSync(path.join(localRepo, 'assets', 'css', 'cves.css'), 'utf8'), cssUpdated);
+    execSync('git push origin main --no-verify', { cwd: localRepo, stdio: 'pipe' });
+
+    // Conflicting divergence: bot and local modify the same file differently -> rebase aborts cleanly leaving zero conflict markers
+    fs.writeFileSync(path.join(localRepo, 'assets', 'css', 'cves.css'), '.cve-id { color: #ff0000; }\n');
+    execSync('git add assets/css/cves.css && git commit -m "style: red cve"', { cwd: localRepo, stdio: 'pipe' });
+
+    execSync('git pull', { cwd: botRepo, stdio: 'pipe' });
+    fs.writeFileSync(path.join(botRepo, 'assets', 'css', 'cves.css'), '.cve-id { color: #0000ff; }\n');
+    execSync('git add assets/css/cves.css && git commit -m "style: blue cve" && git push origin main', {
+        cwd: botRepo,
+        stdio: 'pipe'
+    });
+
+    await assert.rejects(
+        () => checkAndSyncCves({
+            projectRoot: localRepo,
+            dataRoot: path.join(localRepo, 'assets', 'data'),
+            jazeListPath: path.join(localRepo, 'assets', 'data', 'cves-list.json'),
+            jazeLocalPath: path.join(localRepo, 'assets', 'data', 'cves-local.json'),
+            v1tPath: v1tSource,
+            prePush: true,
+            commit: true,
+            generateSite: fakeBuild,
+            fetchImpl: mitreFetch
+        }),
+        /auto-rebase stopped cleanly due to conflicts/
+    );
+    assert.equal(fs.existsSync(path.join(localRepo, '.git', 'REBASE_HEAD')), false);
+    assert.equal(fs.existsSync(path.join(localRepo, '.git', 'rebase-merge')), false);
+    assert.equal(execSync('git status --porcelain', { cwd: localRepo, encoding: 'utf8' }).trim(), '');
+
+    // Simulated unfinished merge conflict (MERGE_HEAD): check must abort immediately without touching index.html
+    fs.writeFileSync(path.join(localRepo, '.git', 'MERGE_HEAD'), `${botSha2}\n`);
+    const sentinel = '<<<<<<< HEAD\nmanual\n=======\nremote\n>>>>>>>\n';
+    fs.writeFileSync(path.join(localRepo, 'index.html'), sentinel);
+    await assert.rejects(
+        () => checkAndSyncCves({
+            projectRoot: localRepo,
+            dataRoot: path.join(localRepo, 'assets', 'data'),
+            jazeListPath: path.join(localRepo, 'assets', 'data', 'cves-list.json'),
+            jazeLocalPath: path.join(localRepo, 'assets', 'data', 'cves-local.json'),
+            v1tPath: v1tSource,
+            prePush: true,
+            commit: true,
+            generateSite: fakeBuild,
+            fetchImpl: mitreFetch
+        }),
+        /unfinished Git merge/
+    );
+    assert.equal(fs.readFileSync(path.join(localRepo, 'index.html'), 'utf8'), sentinel, 'Must not overwrite conflicted files');
+    fs.unlinkSync(path.join(localRepo, '.git', 'MERGE_HEAD'));
 });
 
 test('local .git/hooks/pre-push skips cleanly on branch deletion and parses CLI flags', t => {
@@ -399,6 +575,8 @@ test('local .git/hooks/pre-push skips cleanly on branch deletion and parses CLI 
 
     assert.ok(!SYNC_GIT_PATHS.includes('dist'));
     assert.throws(() => parseCheckArgs(['--remote', '--local']), /Cannot specify both/);
+    assert.equal(parseCheckArgs(['--no-remote-sync']).noRemoteSync, true);
+    assert.equal(fs.existsSync(path.join(projectRoot, '.gitattributes')), true);
 });
 
 test('GitHub Actions workflows satisfy direct-to-main zero-touch automation contract', () => {
